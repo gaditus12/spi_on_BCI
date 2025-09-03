@@ -57,36 +57,38 @@ def hjorth_params(x):
 
 # -------------------- SPI-50 (binary, median) --------------------
 def spi50_waveform(x, fs, fmin, fmax):
-    # choose a safe FIR length in seconds: ≤ half the signal, capped at 1.0 s
-    dur_sec = len(x) / fs
-    fl_sec = min(1.0, 0.5 * dur_sec)
-    # keep a lower bound so kernel isn't tiny
-    fl_sec = max(0.25, fl_sec)       # 250 ms .. 1.0 s
-    filter_length = f"{fl_sec:.6f}s"
-
+    """
+    Exact SPI-50 implementation matching feat_spi_alpha:
+    - FIR filter via mne.filter.filter_data (zero-phase, 'firwin' design, Hamming window)
+    - Median binarization
+    - Run-length coefficient of variation (population std, ddof=0)
+    """
+    # 1) Band-pass with MNE using defaults that feat_spi_alpha relies on
+    #    (method='fir', fir_design='firwin', fir_window='hamming', phase='zero-double')
     xf = mne.filter.filter_data(
-        x[np.newaxis, :],
+        x[np.newaxis, :],  # MNE expects shape (n_channels, n_times)
         sfreq=fs,
         l_freq=fmin,
         h_freq=fmax,
-        method='fir',
-        phase='zero-double',
-        fir_design='firwin',
-        fir_window='hamming',
-        filter_length=filter_length,  # <-- critical change
         verbose=False
     )[0]
 
+    # 2) Median split → binary states
     states = (xf > np.median(xf)).astype(np.int8)
+
+    # 3) Run-lengths (segment durations between switches)
     switches = np.diff(states).nonzero()[0] + 1
     if switches.size < 1:
         return float('nan')
     seg_starts = np.r_[0, switches, states.size]
     durations = np.diff(seg_starts)
+
+    # 4) SPI = sigma / mu (population std to match np.std default in the reference)
     mu = durations.mean()
     sigma = durations.std(ddof=0)
     return float(sigma / mu) if mu > 0 else float('nan')
-# -------------------- SPI-States (quartiles; per-state run-length CV) --------------------
+
+    # -------------------- SPI-States (quartiles; per-state run-length CV) --------------------
 def spi_states_waveform(x, fs, fmin, fmax, prefix):
     """
     Quartile-based states on band-passed waveform x_b:
