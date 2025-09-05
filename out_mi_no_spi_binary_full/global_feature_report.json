@@ -1,0 +1,11 @@
+{
+  "summary_csv_used": "C:\\Users\\Ilgin\\Desktop\\Dr. Ilgin SOGUT\\Creating the Future\\pythonProject\\out_mi_no_spi_binary_full\\summary_all_patients.csv",
+  "n_significant_rows": 207,
+  "alpha": 0.05,
+  "weighting": {
+    "base": 0.5,
+    "slope": 0.1,
+    "cap": 0.8
+  },
+  "missing_importance_files": []
+}

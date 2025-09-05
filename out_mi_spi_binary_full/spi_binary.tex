@@ -1,0 +1,190 @@
+\documentclass[11pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage{graphicx}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{microtype}
+\usepackage{xcolor}
+\usepackage{float}        % <-- to place figures exactly where referenced
+\usepackage[hidelinks]{hyperref}
+
+\title{Do State-Persistence Irregularity (SPI) Features Generalize Beyond Visual Imagery?\\
+A Dependence-Robust Study on BCI Competition IV-2a Motor Imagery EEG}
+
+\author{Ilgin Sogut \\ MSc Electronics \& ICT Engineering, KU Leuven \\ \texttt{sogut.ilgin@gmail.com}}
+\date{September 2025}
+
+\begin{document}
+\maketitle
+
+\rule{\textwidth}{0.4pt}\\[-2pt]
+\textbf{Confidential Draft --- Not for Redistribution}\\
+\copyright~2025 Ilgin Sogut. This pre-publication draft is shared solely for academic review.\\[-2pt]
+\rule{\textwidth}{0.4pt}
+
+\begin{abstract}
+\emph{State-Persistence Irregularity} (SPI) is a family of temporal features that quantify the irregularity of dwell-times in amplitude-defined states of band-passed EEG waveforms. SPI was originally proposed and validated for voluntary visual imagery with long trials. Here we ask whether SPI \emph{generalizes} to a different domain---motor imagery (MI). Using the BCI Competition IV-2a dataset (binary left vs.\ right), we train per-channel univariate models across 22 channels and 9 subjects, and we assess significance with dependence-robust $p$-value aggregation. Results show that SPI-only features yield statistically significant above-chance decoding across subjects for linear SVM and elastic-net logistic regression, with a consistent ``many-weak'' effect pattern. Aggregated feature importance indicates that SPI emphasizes $\mu/\theta$ state-variability and $\beta$ SPI-50, paralleling the structure highlighted by classical domain features (Hjorth, bandpower). While absolute accuracies are lower than domain features, the evidence supports SPI as a compact, interpretable descriptor that captures genuine MI-related dynamics beyond its original application domain.
+\end{abstract}
+
+\section{Introduction}
+Motor imagery (MI) EEG decoding is often built on bandpower and related spectral features. However, rhythmic neural activity also exhibits cycle-level irregularities---how long the signal persists in high/low amplitude states. \emph{State-Persistence Irregularity} (SPI) was introduced to quantify such irregularities by computing the coefficient of variation (CV) of run-lengths after simple amplitude discretizations of narrow-band waveforms \cite{sogut2025spi}. The initial SPI evidence was obtained in voluntary visual imagery with long ($\sim$20\,s) trials; thus, whether SPI transfers to short, noisier MI trials remains an open question.
+
+We evaluate SPI on the BCI Competition IV-2a dataset \cite{brunner2008bci}, restricting to binary left vs.\ right hand MI. Our goal is not to surpass state-of-the-art accuracy but to test \emph{generalization}: do SPI-only models provide statistically credible information on MI, and do their importance patterns align with motor rhythms in a way comparable to classical (non-SPI) features?
+
+\section{Methods}
+\subsection{Dataset and task}
+BCI Competition IV-2a contains EEG from $N=9$ subjects, $C=22$ scalp channels, and four MI classes (left, right, foot, tongue) \cite{brunner2008bci}. We restrict analysis to binary left vs.\ right. Per-subject modeling avoids cross-subject leakage.
+
+\subsection{Signal processing and SPI definitions}
+Following our pipeline (see code excerpt below), each trial epoch is band-passed in $\theta$ (4--8\,Hz), $\mu$ (8--13\,Hz), $\beta$ (13--30\,Hz), and $\gamma$ (30--45\,Hz). To avoid ``filter length $>$ signal'' on short epochs, we use a hybrid design: if the epoch is short, a $4^{\text{th}}$-order zero-phase Butterworth (filtfilt) is used; otherwise, a short zero-phase FIR via MNE’s \texttt{firwin} (Hamming) is used.
+
+Let $x_b(t)$ denote the band-passed waveform in band $b$. We compute:
+\begin{itemize}
+    \item \textbf{SPI-50} (per band): binary states by median split of $x_b$; compute run-lengths $\{d_i\}$ between state switches and report
+    \[
+    \mathrm{SPI50}_b \;=\; \frac{\mathrm{std}(\{d_i\})}{\mathrm{mean}(\{d_i\})}.
+    \]
+    \item \textbf{SPI-States} (per band, 4 states): quartile thresholds define states $s\in\{0,1,2,3\}$; for each $s$, compute the CV of run-lengths while the signal stays in state $s$, denoted $\mathrm{CV}_{b,s}$.
+\end{itemize}
+Across four bands this yields 20 SPI features (1 SPI-50 + 4 SPI-States per band).
+
+For comparison (\texttt{no\_spi} condition), we extract classic domain features per channel: log and relative bandpowers (4--45\,Hz total as reference), Hjorth mobility/complexity, and simple band ratios (e.g., $\mu/\beta$). Welch spectra use $n_{\text{perseg}}=\min(256,\text{len(epoch)})$.
+
+\subsection{Univariate modeling pipeline (per channel)}
+For each subject and each channel we train three classifiers using nested CV:
+\begin{enumerate}
+    \item ElasticNet Logistic Regression (\texttt{solver=saga}, $l_1$ ratio 0.5, $C=0.5$),
+    \item Linear SVM (\texttt{class\_weight=balanced}),
+    \item Random Forest (80 estimators, depth 3, \texttt{balanced\_subsample}).
+\end{enumerate}
+Pipelines include median imputation; scaling for linear models; and \texttt{SelectKBest} (ANOVA $F$) with $k\in\{5,8,10\}$ tuned in the \emph{inner} CV to avoid leakage. Outer CV uses up to 5 stratified folds. We aggregate predictions across outer folds to obtain a single per-channel confusion count.
+
+\paragraph{Per-channel significance vs.\ chance.}
+Let $n_{\text{test}}$ be the total number of outer-CV test predictions and $n_{\text{correct}}$ the number correct. With binary chance $p_0=0.5$, the exact one-sided binomial tail is
+\[
+p_{\text{binom}} \;=\; \Pr\!\big[X \ge n_{\text{correct}}\big], \quad X\sim \mathrm{Binomial}(n_{\text{test}},p_0).
+\]
+This yields 66 $p$-values per subject (22 channels $\times$ 3 classifiers).
+
+\subsection{Dependence-robust aggregation of $p$-values}
+Channels are spatially correlated and the linear models are correlated (via shared data). To summarize evidence \emph{within} a subject we therefore use two methods that tolerate dependence:
+
+\paragraph{Simes test} Sort the $m$ $p$-values $p_{(1)}\le\cdots\le p_{(m)}$ and report
+\[
+p_{\text{Simes}} \;=\; \min_{i=1,\dots,m} \frac{m\,p_{(i)}}{i},
+\]
+which controls type-I error under positive dependence (PRDS).
+
+\paragraph{Harmonic Mean $p$ (HMP)} Define $p_{\text{HMP}}\!=\!\min\!\Big(1,\frac{m}{\sum_i \!1/\max(p_i,\epsilon)}\Big)$; powerful in "many weak'' regimes and empirically robust to dependence.
+
+We also compute Fisher’s and Stouffer’s combinations within-subject for comparison (Fisher favors a few very small $p$; Stouffer favors many modest effects). \emph{Across subjects} (assumed independent), we combine per-subject $p$-values with Fisher’s method.
+
+\section{Results}
+\subsection{Subject-wise significance and across-subject evidence}
+\label{sec:significance}
+Figure~\ref{fig:heatmap} displays, for each subject and classifier, the Simes-aggregated $p$ over all 22 channels (SPI-only features). Several subjects reach $p<0.05$ for ElasticNet and SVM; Random Forest is weaker. The bottom row shows the across-subject Fisher combination for each classifier: SVM is clearly significant ($p\approx 3.1{\times}10^{-5}$), ElasticNet is strongly significant ($p\approx 6.0{\times}10^{-4}$), and Random Forest is not.
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=\linewidth]{fig1_heatmap_binary.png}
+  \caption{\textbf{Per-subject $\times$ classifier significance (SPI-only).} Within-subject aggregation via Simes over 22 channels; bottom row shows across-subject Fisher combination. Darker color indicates larger $-\log_{10} p$.}
+  \label{fig:heatmap}
+\end{figure}
+
+Figure~\ref{fig:overall} summarizes these across-subject $p$-values numerically. The gap between SVM/ElasticNet and Random Forest suggests that SPI effects are approximately linear in the feature space, consistent with many weak but coherent cues rather than a few large nonlinear interactions.
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=\linewidth]{fig2_global_binary.png}
+  \caption{\textbf{Across-subject significance (Fisher of Simes).} SVM and ElasticNet yield robust evidence that SPI-only features carry MI information; Random Forest does not.}
+  \label{fig:overall}
+\end{figure}
+
+\subsection{Per-channel accuracies: a many-weak-signal regime}
+\label{sec:accdist}
+Per-channel accuracy distributions (Fig.~\ref{fig:violins}) are slightly right-shifted from 0.5 but have substantial overlap with chance, a hallmark of diffuse effects. In such regimes, aggregating evidence across many channels is essential; Simes/HMP exploit this by guarding against false positives under dependence while still being sensitive to broad, weak signals.
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=\linewidth]{fig3_acc_distribution_binary.png}
+  \caption{\textbf{Per-channel accuracies (SPI-only).} The distributions across channels lie just above chance, supporting a ``many-weak'' signal model---precisely where Simes/HMP are advantageous.}
+  \label{fig:violins}
+\end{figure}
+
+\subsection{Subject-level mean accuracies and responders}
+\label{sec:means}
+Figure~\ref{fig:means} aggregates accuracy by subject and classifier. Stars denote subjects whose within-subject Simes $p<0.05$. These “responder” subjects align with the significance map (Fig.~\ref{fig:heatmap}), reinforcing that the observed gains are not dominated by a single idiosyncratic subject but are repeated across multiple participants.
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=\linewidth]{fig4_patient_means_binary.png}
+  \caption{\textbf{Mean accuracy per subject (SPI-only).} Stars indicate subjects significant under Simes. Linear models show consistent, albeit modest, gains across several subjects.}
+  \label{fig:means}
+\end{figure}
+
+\subsection{What SPI focuses on vs.\ domain features}
+\label{sec:featimp}
+To understand \emph{what} SPI captures, we aggregated per-channel feature importances from significant runs, weighting each run by a clipped linear function of $-\log_{10} p$ (the script computes gentle weights with \texttt{base}, \texttt{slope}, \texttt{cap}). The resulting global rankings are shown in Figs.~\ref{fig:spi_imp} (SPI-only) and \ref{fig:domain_imp} (domain-only).
+
+\paragraph{SPI-only (Fig.~\ref{fig:spi_imp}).}
+$\mu$- and $\theta$-band SPI-States (CV of dwell-times in lower-middle states) dominate, together with $\beta$ SPI-50. This is consistent with MI physiology: sensorimotor $\mu$ de/synchronization and $\beta$ modulation change the persistence of low/high amplitude periods, not just average power. SPI turns these persistence fluctuations into compact, scale-free features.
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=\linewidth]{global_feature_top20_spi.png}
+  \caption{\textbf{Aggregated feature importances: SPI-only.} $\mu$ and $\theta$ SPI-States dominate; $\beta$ SPI-50 is also prominent. This aligns with sensorimotor rhythm dynamics expected in MI.}
+  \label{fig:spi_imp}
+\end{figure}
+
+\paragraph{Domain-only (Fig.~\ref{fig:domain_imp}).}
+Hjorth complexity/mobility and bandpowers dominate, as expected. Importantly, the \emph{subjects/channels} highlighted as informative under domain features are broadly mirrored under SPI-only---even though absolute accuracy is higher for domain features. This qualitative correspondence supports the claim that SPI captures genuine MI-related structure rather than dataset-specific artifacts from its original (visual imagery) context.
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=\linewidth]{global_feature_top20_domain.png}
+  \caption{\textbf{Aggregated feature importances: domain-only.} Hjorth and bandpower features dominate. The qualitative overlap with SPI-only importances suggests complementary views of the same underlying rhythms.}
+  \label{fig:domain_imp}
+\end{figure}
+
+\section{Interpretation: why the significance is real}
+A natural concern is that mean accuracies are only slightly above chance (e.g., average correct $\approx 75$ out of 144 vs.\ 72 at chance). The key point is that (i) per-channel tests use the \emph{exact} binomial tail, and (ii) our meta-analysis borrows strength across channels \emph{without} assuming independence. Simes’ test remains valid under positive dependence; HMP is robust when many weak effects are present. The consistent significance across multiple independent subjects and across two different linear models (SVM, ElasticNet) makes a chance explanation unlikely. In short: many weak, concordant cues \emph{do} accumulate into reliable evidence when analyzed with the right statistics.
+
+\section{Reproducibility snapshot (matching the code)}
+Our pipeline (summarized verbatim from the implementation) performs:
+\begin{itemize}
+  \item automatic bandpass (IIR for short epochs, FIR otherwise); Welch spectrum for domain features;
+  \item SPI-50 and SPI-States per band ($\theta,\mu,\beta,\gamma$), yielding 20 SPI features;
+  \item per-channel nested CV: median imputation; standardization for linear models; \texttt{SelectKBest} (ANOVA $F$) with $k\in\{5,8,10\}$ tuned in inner CV; ElasticNet, linear SVM, Random Forest as classifiers;
+  \item per-channel significance via one-sided exact binomial tail against 0.5;
+  \item within-subject aggregation of 66 $p$-values via Simes/HMP (plus Fisher/Stouffer for comparison);
+  \item across-subject aggregation via Fisher on the subject-level Simes $p$.
+\end{itemize}
+All figures in this paper are produced by a standalone plotting script that reads the cross-subject summary and renders: (i) subject$\times$classifier significance heatmap with a combined row, (ii) overall bar plot (Fisher of Simes), (iii) per-channel accuracy distributions, (iv) per-subject mean accuracies with significance markers, and (v) global SPI/domain feature-importance plots.
+
+\section{Conclusion}
+SPI features, conceived for visual imagery, generalize to MI EEG: SPI-only models show robust \emph{statistical} evidence across subjects with linear classifiers, and their importance patterns parallel those of domain features. This supports SPI as a compact, assumption-light complement to power-based features for EEG decoding.
+
+\begin{thebibliography}{9}
+
+\bibitem{brunner2008bci}
+C.~Brunner, R.~Leeb, G.~R. Müller-Putz, A.~Schlögl, and G.~Pfurtscheller,
+\newblock ``BCI Competition 2008 -- Graz data set A,''
+\newblock \emph{BCI Competition IV}, 2008.
+
+\bibitem{sogut2025spi}
+I.~Sogut,
+\newblock ``State-Persistence Irregularity: SPI-50 and SPI-States,''
+\newblock Confidential manuscript, KU Leuven, 2025.
+
+\bibitem{simes1986}
+R.~J. Simes,
+\newblock ``An improved Bonferroni procedure for multiple tests of significance,''
+\newblock \emph{Biometrika}, 73(3):751--754, 1986.
+
+\bibitem{wilson2019hmp}
+D.~J. Wilson,
+\newblock ``The harmonic mean \emph{p}-value for combining dependent tests,''
+\newblock \emph{Proc.\ Natl.\ Acad.\ Sci.\ USA}, 116(4):1195--1200, 2019.
+
+\end{thebibliography}
+\end{document}

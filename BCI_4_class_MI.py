@@ -40,6 +40,36 @@ def infer_fs(times: np.ndarray) -> float:
     fs = 1.0 / dt
     return float(np.round(fs))
 
+def fir_bandpass_mne_waveform(x, fs, fmin, fmax):
+    """
+    Short zero-phase FIR for short epochs to avoid 'filter_length > signal'.
+    Uses MNE's firwin (Hamming) design.
+    """
+    if len(x) < int(3 * fs):
+        fl = max(31, min(len(x) - 1, int(0.2 * fs)))  # ~0.2 s of taps
+    else:
+        fl = 'auto'
+    xf = mne.filter.filter_data(
+        x[np.newaxis, :], sfreq=fs, l_freq=fmin, h_freq=fmax,
+        filter_length=fl, fir_design='firwin', fir_window='hamming',
+        verbose=False
+    )[0]
+    return xf
+
+def bandpass_waveform_auto(x, fs, fmin, fmax):
+    """
+    Auto filter choice:
+    - short epochs  → IIR (Butterworth + filtfilt)
+    - longer epochs → FIR (MNE firwin + zero-phase)
+    """
+    if len(x) < int(3 * fs):
+        b, a = butter(4, [fmin/(0.5*fs), fmax/(0.5*fs)], btype='band')
+        return filtfilt(b, a, x)
+    else:
+        return fir_bandpass_mne_waveform(x, fs, fmin, fmax)
+
+
+
 def butter_bandpass(low, high, fs, order=4):
     ny = 0.5 * fs
     return butter(order, [low/ny, high/ny], btype='band')
@@ -65,16 +95,11 @@ def spi50_waveform(x, fs, fmin, fmax):
     """
     # 1) Band-pass with MNE using defaults that feat_spi_alpha relies on
     #    (method='fir', fir_design='firwin', fir_window='hamming', phase='zero-double')
-    xf = mne.filter.filter_data(
-        x[np.newaxis, :],  # MNE expects shape (n_channels, n_times)
-        sfreq=fs,
-        l_freq=fmin,
-        h_freq=fmax,
-        verbose=False
-    )[0]
+    xb = bandpass_waveform_auto(x, fs, fmin, fmax)
+
 
     # 2) Median split → binary states
-    states = (xf > np.median(xf)).astype(np.int8)
+    states = (xb > np.median(xb)).astype(np.int8)
 
     # 3) Run-lengths (segment durations between switches)
     switches = np.diff(states).nonzero()[0] + 1
@@ -91,11 +116,10 @@ def spi50_waveform(x, fs, fmin, fmax):
     # -------------------- SPI-States (quartiles; per-state run-length CV) --------------------
 def spi_states_waveform(x, fs, fmin, fmax, prefix):
     """
-    Quartile-based states on band-passed waveform x_b:
-      s=0: x<=Q1, s=1: Q1<x<=Q2, s=2: Q2<x<=Q3, s=3: x>Q3
-    Returns dict {f"{prefix}_s{k}_cv": CV(run-lengths in state k)}.
+    Quartile states on FIR-bandpassed waveform (same filter as SPI-50).
+    Outputs {f"{prefix}_s{k}_cv": ...} for k=0..3.
     """
-    xb = bandpass_waveform(x, fs, fmin, fmax, order=4)
+    xb = bandpass_waveform_auto(x, fs, fmin, fmax)
     if xb.size == 0:
         return {f"{prefix}_s{k}_cv": np.nan for k in range(4)}
     q1, q2, q3 = np.quantile(xb, [0.25, 0.50, 0.75])
@@ -106,15 +130,18 @@ def spi_states_waveform(x, fs, fmin, fmax, prefix):
     s[xb > q3] = 3
     diffs = np.diff(s)
     change_idx = np.where(diffs != 0)[0] + 1
-    starts = np.r_[0, change_idx]; ends = np.r_[change_idx, len(s)]
-    run_states = s[starts]; run_lengths = ends - starts
+    starts = np.r_[0, change_idx]
+    ends = np.r_[change_idx, len(s)]
+    run_states = s[starts]
+    run_lengths = ends - starts
     out = {}
     for k in range(4):
         rl_k = run_lengths[run_states == k]
-        if rl_k.size < 2: out[f"{prefix}_s{k}_cv"] = np.nan
+        if rl_k.size < 2:
+            out[f"{prefix}_s{k}_cv"] = np.nan
         else:
             mu = rl_k.mean(); sd = rl_k.std(ddof=0)
-            out[f"{prefix}_s{k}_cv"] = float(sd/mu) if mu > 0 else np.nan
+            out[f"{prefix}_s{k}_cv"] = float(sd / mu) if mu > 0 else np.nan
     return out
 
 # -------------------- Feature extraction per epoch & channel --------------------
@@ -155,9 +182,9 @@ def extract_features_for_epoch(x, fs, include_gamma=True):
         if name in ["theta","mu","beta"] or (name=="gamma" and include_gamma):
             feats[f"spi50_{name}"] = spi50_waveform(x, fs, lo, hi)
 
-    # 5) SPI-States (theta and mu only)
-    feats.update(spi_states_waveform(x, fs, 4, 8,  prefix="spi_states_theta"))
-    feats.update(spi_states_waveform(x, fs, 8, 13, prefix="spi_states_mu"))
+    # 5) SPI-States for every band we include
+    for name, (lo, hi) in bands.items():
+        feats.update(spi_states_waveform(x, fs, lo, hi, prefix=f"spi_states_{name}"))
 
     return feats
 
@@ -189,7 +216,7 @@ def get_models():
                            decision_function_shape="ovr"),
         "ElasticNetLogReg": LogisticRegression(
             penalty="elasticnet", solver="saga", l1_ratio=0.5, C=0.5,
-            max_iter=4000, multi_class="multinomial", class_weight="balanced",
+            max_iter=4000, class_weight="balanced",
             random_state=42)
     }
 
@@ -302,8 +329,14 @@ def select_feature_columns(feat_df, feature_mode):
     non_spi_cols = [c for c in all_cols if c not in spi_cols]
     if feature_mode == "spi_only":
         chosen = spi_cols
+    elif feature_mode == "spi_50":
+        chosen=[c for c in all_cols if c.startswith("spi50_")]
     elif feature_mode == "no_spi":
         chosen = non_spi_cols
+    elif feature_mode == "domain_spi_50":
+        chosen = non_spi_cols + [c for c in all_cols if c.startswith("spi50_")]
+
+
     else:
         chosen = non_spi_cols + spi_cols
     if len(chosen) == 0:
@@ -432,7 +465,7 @@ def parse_patients_arg(arg_str: str, data_dir: Path):
     return sorted(set(ids))
 
 def mode_label(feature_mode: str):
-    return {"all":"combi", "spi_only":"spi_only", "no_spi":"no_spi"}[feature_mode]
+    return {"all":"combi", "spi_only":"spi_only", "no_spi":"no_spi", "spi_50": "spi_50", "domain_spi_50": "domain_spi_50"}[feature_mode]
 
 def patient_out_dir(root_out: Path, pid: int, binary: bool, feature_mode: str):
     tag = f"p{pid}_{'binary' if binary else 'multiclass'}_{mode_label(feature_mode)}"
@@ -452,7 +485,7 @@ def main():
     ap.add_argument("--include_gamma", type=int, default=1,
                     help="Include gamma band features/SPI (1/0)")
     ap.add_argument("--feature_mode", type=str, default="all",
-                    choices=["all","spi_only","no_spi"],
+                    choices=["all","spi_only","no_spi", "domain_spi_50", "spi_50"],
                     help="Feature set: all = domain+SPI, spi_only = SPI only, no_spi = domain only")
     ap.add_argument("--binary", action="store_true",
                     help="If set, restrict to 'left' vs 'right' (binary task).")
