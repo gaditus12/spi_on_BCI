@@ -145,50 +145,56 @@ def spi_states_waveform(x, fs, fmin, fmax, prefix):
     return out
 
 # -------------------- Feature extraction per epoch & channel --------------------
-def extract_features_for_epoch(x, fs, include_gamma=True):
-    # MI bands
+def extract_features_for_epoch(x, fs, include_gamma=True, spi_bands=None, feature_mode='all'):
+    # MI bands for domain features
     bands = {"theta": (4,8), "mu": (8,13), "beta": (13,30)}
-    if include_gamma: bands["gamma"] = (30,45)
+    if include_gamma:
+        bands["gamma"] = (30,45)
 
     feats = {}
-    f, Pxx = welch(x, fs=fs, nperseg=min(256, len(x)), noverlap=None)
-    mask_total = (f >= 4) & (f <= 45)
-    total_pow = np.trapz(Pxx[mask_total], f[mask_total]) + 1e-12
 
-    # 1) log absolute bandpowers
+    if feature_mode != "spi_only":
+        # ----- Domain features (unchanged): computed for all bands in `bands`
+        f, Pxx = welch(x, fs=fs, nperseg=min(256, len(x)), noverlap=None)
+        mask_total = (f >= 4) & (f <= 45)
+        total_pow = np.trapz(Pxx[mask_total], f[mask_total]) + 1e-12
+
+        for name,(lo,hi) in bands.items():
+            m = (f>=lo)&(f<=hi)
+            bp = np.trapz(Pxx[m], f[m]) + 1e-12
+            feats[f"logvar_{name}"] = float(np.log(bp))
+
+        for name,(lo,hi) in bands.items():
+            m = (f>=lo)&(f<=hi)
+            bp = np.trapz(Pxx[m], f[m]) + 1e-12
+            feats[f"rel_{name}"] = float(bp/total_pow)
+
+        mob, comp = hjorth_params(x)
+        feats["hjorth_mob"] = mob
+        feats["hjorth_comp"] = comp
+
+        if "gamma" not in bands:
+            feats["ratio_mu_beta"]  = float(feats["rel_mu"]  / (feats["rel_beta"]  + 1e-12))
+            feats["ratio_mu_theta"] = float(feats["rel_mu"]  / (feats["rel_theta"] + 1e-12))
+
+    # ----- SPI features: only for requested `spi_bands`
+    # if None → default to all available bands
+    if spi_bands is None:
+        spi_bands = set(bands.keys())
+
+    # SPI-50
     for name,(lo,hi) in bands.items():
-        m = (f>=lo)&(f<=hi)
-        bp = np.trapz(Pxx[m], f[m]) + 1e-12
-        feats[f"logvar_{name}"] = float(np.log(bp))
-
-    # 2) relative bandpowers
-    for name,(lo,hi) in bands.items():
-        m = (f>=lo)&(f<=hi)
-        bp = np.trapz(Pxx[m], f[m]) + 1e-12
-        feats[f"rel_{name}"] = float(bp/total_pow)
-
-    # 3) Hjorth
-    mob, comp = hjorth_params(x)
-    feats["hjorth_mob"] = mob
-    feats["hjorth_comp"] = comp
-
-    # If gamma excluded, add two ratios to keep 10 domain features
-    if "gamma" not in bands:
-        feats["ratio_mu_beta"]  = float(feats["rel_mu"]  / (feats["rel_beta"]  + 1e-12))
-        feats["ratio_mu_theta"] = float(feats["rel_mu"]  / (feats["rel_theta"] + 1e-12))
-
-    # 4) SPI-50 (theta/mu/beta/(gamma optional))
-    for name,(lo,hi) in bands.items():
-        if name in ["theta","mu","beta"] or (name=="gamma" and include_gamma):
+        if name in spi_bands:
             feats[f"spi50_{name}"] = spi50_waveform(x, fs, lo, hi)
 
-    # 5) SPI-States for every band we include
-    for name, (lo, hi) in bands.items():
-        feats.update(spi_states_waveform(x, fs, lo, hi, prefix=f"spi_states_{name}"))
+    # SPI-States
+    for name,(lo,hi) in bands.items():
+        if name in spi_bands:
+            feats.update(spi_states_waveform(x, fs, lo, hi, prefix=f"spi_states_{name}"))
 
     return feats
 
-def build_feature_table(raw_df, include_gamma=True, use_tqdm=True):
+def build_feature_table(raw_df, include_gamma=True, use_tqdm=True, spi_bands=None, feature_mode='all'):
     chan_cols = [c for c in raw_df.columns if c.startswith("EEG-")]
     labels_by_epoch = raw_df[["epoch","label"]].drop_duplicates().set_index("epoch")["label"]
     fs = infer_fs(raw_df["time"].values)
@@ -200,10 +206,15 @@ def build_feature_table(raw_df, include_gamma=True, use_tqdm=True):
         it_ch = tqdm(chan_cols, desc=f" epoch {ep} channels", leave=False) if use_tqdm else chan_cols
         for ch in it_ch:
             x = seg[ch].to_numpy()
-            feats = extract_features_for_epoch(x, fs, include_gamma=include_gamma)
+            feats = extract_features_for_epoch(
+                x, fs,
+                include_gamma=include_gamma,
+                spi_bands=spi_bands, 
+                feature_mode=feature_mode)
             rows.append({"epoch": int(ep), "channel": ch, "label": labels_by_epoch.loc[ep], **feats})
     feat_df = pd.DataFrame(rows)
     return feat_df, fs
+
 
 # -------------------- Models + utils --------------------
 def get_models():
@@ -349,6 +360,31 @@ def choose_outer_splits(y, max_splits=5):
     n_splits = max(2, min(max_splits, int(min_per_class)))
     return n_splits
 
+# -------------------- SPI bands arg parsing --------------------
+def parse_spi_bands_arg(arg_str: str, include_gamma: bool):
+    """
+    Returns a set like {'theta','mu','beta','gamma'} controlling which bands
+    get SPI features. If arg_str is empty/'all'/'auto', returns all available
+    (theta, mu, beta, and gamma iff include_gamma=True).
+    """
+    allowed = {"theta", "mu", "beta", "gamma"}
+    if not arg_str or arg_str.strip().lower() in {"all", "auto"}:
+        chosen = {"theta", "mu", "beta"}
+        if include_gamma:
+            chosen.add("gamma")
+        return chosen
+
+    toks = [t.strip().lower() for t in arg_str.split(",") if t.strip()]
+    chosen = {t for t in toks if t in allowed}
+    if "gamma" in chosen and not include_gamma:
+        logging.warning("`--spi_bands` includes 'gamma' but --include_gamma=0; ignoring 'gamma'.")
+        chosen.discard("gamma")
+
+    if not chosen:
+        logging.warning("No valid SPI bands chosen for SPI features; SPI will be skipped.")
+    return chosen
+
+
 # -------------------- Univariate per-channel with nested CV (k only) --------------------
 def run_univariate_channel(feat_df, channel, out_dir, label_encoder, feature_cols, p0, k_grid=(5,8,10), use_tqdm=True):
     ch_df = feat_df[feat_df["channel"] == channel].reset_index(drop=True)
@@ -491,6 +527,10 @@ def main():
                     help="If set, restrict to 'left' vs 'right' (binary task).")
     ap.add_argument("--verbose", action="store_true", help="Verbose logging (DEBUG)")
     ap.add_argument("--no_tqdm", action="store_true", help="Disable progress bars")
+    ap.add_argument("--spi_bands", type=str, default="",
+                help="Comma-separated bands to use for SPI only (theta,mu,beta,gamma). "
+                     "Examples: 'mu', 'mu,beta'. Default: all available (theta,mu,beta[,gamma]).")
+
     args = ap.parse_args()
 
     logging.basicConfig(
@@ -506,6 +546,9 @@ def main():
     pats = parse_patients_arg(args.patients, data_dir)
     if not pats:
         raise SystemExit("No patients resolved from --patients. Check names/patterns.")
+    # resolve SPI bands set for this run
+    chosen_spi_bands = parse_spi_bands_arg(args.spi_bands, include_gamma=bool(args.include_gamma))
+
 
     logging.info(f"=== Batch MI pipeline ===")
     logging.info(f"Data dir: {data_dir.resolve()}")
@@ -513,6 +556,8 @@ def main():
     logging.info(f"Binary task: {args.binary}")
     logging.info(f"Feature mode: {args.feature_mode} -> label '{mode_label(args.feature_mode)}'")
     logging.info(f"Include gamma: {bool(args.include_gamma)}")
+    logging.info(f"SPI bands: {sorted(chosen_spi_bands) if chosen_spi_bands else 'none (SPI disabled)'}")
+
 
     all_rows = []  # cross-patient summary rows
 
@@ -536,7 +581,7 @@ def main():
             logging.info(f"[p{pid}] Binary filter applied. Remaining classes: {raw['label'].unique().tolist()}")
 
         # feature build
-        feat_df, fs = build_feature_table(raw, include_gamma=bool(args.include_gamma), use_tqdm=not args.no_tqdm)
+        feat_df, fs = build_feature_table(raw, include_gamma=bool(args.include_gamma), use_tqdm=not args.no_tqdm, spi_bands=chosen_spi_bands, feature_mode=args.feature_mode)
         (patient_dir / "features.csv").write_text(feat_df.to_csv(index=False))
 
         # select columns per mode
